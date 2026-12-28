@@ -1,363 +1,273 @@
 # Autonomous Research Agent
 
-Give it a topic → it researches, writes a full report, safety-checks it, caches it, and remembers it. Built on AWS with a real multi-agent pipeline, red teaming, and LLM evaluation on every request.
+A multi-agent service that turns a topic into a written report. It drafts with a LangGraph pipeline, reviews its own work, screens input and output with AWS Bedrock Guardrails, remembers past reports, and runs on AWS ECS Fargate.
 
----
+> **Scope:** the agents write from the language model's own knowledge. They do not browse the web, so verify facts before relying on a report.
 
-## What It Uses
+## Contents
 
-| Component | What It Does |
-|---|---|
-| **FastAPI** | REST API — receives topics, returns reports |
-| **LangGraph** | 4-agent pipeline: Research → Summarize → Write → Verify |
-| **TensorZero** | LLM gateway — routes to Gemini `gemini-3.1-flash-lite`, falls back to Groq `openai/gpt-oss-120b` (pinned to 2026.6.0, the final release; the project is archived) |
-| **AWS Bedrock Guardrails** | Blocks harmful input and output automatically |
-| **Redis (ElastiCache)** | Semantic cache + session memory + job queue |
-| **PostgreSQL + pgvector (RDS)** | Long-term memory — stores reports as vectors, enables semantic search |
-| **LangSmith** | Traces every agent run + LLM-as-judge scores every report |
-| **PyRIT 0.14.0** | Automated red team attacks — jailbreak, XPIA, crescendo, skeleton key |
-| **Terraform** | Creates all AWS infrastructure with one command |
-| **GitHub Actions** | Builds Docker images and deploys to ECS automatically on every push |
+- [Features](#features)
+- [Architecture](#architecture)
+- [Project structure](#project-structure)
+- [Local development](#local-development)
+- [Deployment](#deployment)
+- [Configuration](#configuration)
+- [API reference](#api-reference)
+- [Operations](#operations)
+- [Security](#security)
+- [Troubleshooting](#troubleshooting)
+- [Known limitations](#known-limitations)
 
----
+## Features
 
-## File Structure
+| Area           | Implementation                                                                                  |
+| -------------- | ----------------------------------------------------------------------------------------------- |
+| Agent pipeline | LangGraph: Research → Summarize → Write → Verify, with a critic-driven rewrite loop             |
+| LLM gateway    | TensorZero 2026.6.0: Gemini `gemini-3.1-flash-lite`, falling back to Groq `openai/gpt-oss-120b` |
+| Safety         | Bedrock Guardrails on input and output; detected PII is masked or blocked according to policy   |
+| Memory         | Redis semantic cache and session history; PostgreSQL + pgvector long-term memory                |
+| Evaluation     | Four LLM-as-judge scores per report, traced in LangSmith                                        |
+| Red teaming    | PyRIT 0.14.0: jailbreak, XPIA, crescendo and skeleton key attacks                               |
+| Web UI         | 3D pipeline view (Three.js) driven by live job progress                                         |
+| Delivery       | Terraform for infrastructure; GitHub Actions for test, build and deploy                         |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U[Browser / API client] --> ALB[Application Load Balancer]
+    ALB --> API
+    subgraph Task[ECS Fargate task]
+        API[FastAPI]
+        W[Worker + LangGraph]
+        TZ[TensorZero sidecar]
+    end
+    API -->|enqueue| R[(Redis)]
+    R -->|consume| W
+    W --> TZ
+    TZ --> G[Gemini]
+    TZ -.fallback.-> Q[Groq]
+    API --> BG[Bedrock Guardrails]
+    W --> BG
+    W --> DB[(PostgreSQL + pgvector)]
+    W --> LS[LangSmith]
+```
+
+**Request lifecycle**
+
+1. `POST /research` screens the topic and adds a job to a Redis stream.
+2. A worker checks the cache and long-term memory for a recent match.
+3. Otherwise the agents research, summarize, write and verify the report.
+4. The report passes the output guardrail, is stored, and is evaluated.
+5. The client polls `GET /result/{job_id}` for progress and the final report.
+
+## Project structure
 
 ```
-research-agent/
-├── backend/            FastAPI app
+.
+├── backend/              FastAPI application
 │   ├── app/
-│   │   ├── main.py       startup, shutdown, static frontend
-│   │   ├── worker.py     job processing
-│   │   ├── api/          routes and request schemas
-│   │   ├── agents/       LangGraph pipeline
-│   │   ├── core/         config, auth, DB pool
-│   │   ├── llm/          TensorZero client, retry, embeddings
-│   │   ├── storage/      memory, cache, job queue
-│   │   └── services/     guardrails, evaluation, PDF/JSON output
-│   ├── Dockerfile      build from repo root: docker build -f backend/Dockerfile .
+│   │   ├── api/            routes and request schemas
+│   │   ├── agents/         LangGraph pipeline
+│   │   ├── core/           configuration, auth, database pool
+│   │   ├── llm/            gateway client, retry, embeddings
+│   │   ├── services/       guardrails, evaluation, PDF/JSON output
+│   │   ├── storage/        memory, cache, job queue
+│   │   ├── main.py         application entry point
+│   │   └── worker.py       job processing
+│   ├── Dockerfile
 │   └── requirements.txt
-├── frontend/           3D web UI (index.html, css/, js/, vendor/three.js)
-├── gateway/            TensorZero config and prompt templates
-├── redteam/            PyRIT dashboard
+├── frontend/             web UI
+├── gateway/              TensorZero configuration and prompt templates
+├── redteam/              PyRIT dashboard
 ├── infra/
-│   ├── terraform/        AWS resources, one file per area
-│   └── scripts/          bootstrap.sh, infra\scripts\bootstrap.bat
-├── tests/              pytest (no AWS or LLM calls)
-└── .github/workflows/  test, build, deploy
+│   ├── terraform/          AWS resources
+│   └── scripts/            state bootstrap and UI preview
+├── tests/                pytest suite
+└── .github/workflows/    CI/CD pipeline
 ```
 
-Run tests: `pip install -r tests/requirements.txt && python -m pytest`
+## Local development
 
-Preview the UI without a backend: `python infra/scripts/preview.py`, then open `http://localhost:8000/?demo`.
-
----
-
-## Low-cost preset (AWS trial credits)
-
-`terraform apply -var-file=trial.tfvars` runs one small app task, no always-on PyRIT dashboard, no paid VPC interface endpoints and 1-day database backups. It still costs money, so run `terraform destroy -var-file=trial.tfvars` when you are not using it.
-
----
-
-## Prerequisites
-
-Install these before starting:
-
-| Tool | Install | Check |
-|---|---|---|
-| AWS CLI | https://aws.amazon.com/cli/ | `aws --version` |
-| Terraform | https://developer.hashicorp.com/terraform/install | `terraform --version` |
-| Git | https://git-scm.com/downloads | `git --version` |
-
-Docker is **not needed** on your machine. GitHub Actions builds and pushes images automatically.
-
----
-
-## Setup — Follow in Order
-
-### 1. Configure AWS credentials
+Requires Python 3.12.
 
 ```bash
-aws configure
+pip install -r tests/requirements.txt
+python -m pytest
 ```
 
-Enter:
-- **AWS Access Key ID** — AWS Console → your name (top right) → Security Credentials → Create access key
-- **AWS Secret Access Key** — shown once at creation, copy it immediately
-- **Default region** — `ap-south-1`
-- **Default output format** — `json`
+The tests fake Redis and mock AWS, the database and the LLMs. They need no credentials and do not replace an end-to-end check on a deployed stack.
 
----
+To preview the UI with simulated data:
 
-### 2. Create the Terraform backend (one time only)
+```bash
+python infra/scripts/preview.py
+# open http://localhost:8000/?demo
+```
 
-Terraform needs an S3 bucket and DynamoDB table to store its state. Run the bootstrap script to create them:
+## Deployment
 
-**Windows:**
-```cmd
+### Prerequisites
+
+- An AWS account and [AWS CLI](https://aws.amazon.com/cli/), configured with `aws configure` (region `ap-south-1`)
+- [Terraform](https://developer.hashicorp.com/terraform/install) and [Git](https://git-scm.com/downloads)
+- API keys: [Gemini](https://aistudio.google.com/apikey), [Groq](https://console.groq.com/keys) and optionally [LangSmith](https://smith.langchain.com)
+
+Docker is not needed locally; GitHub Actions builds the images.
+
+### 1. Create the Terraform state backend (once)
+
+```bat
 infra\scripts\bootstrap.bat
 ```
 
-**Mac / Linux / Git Bash:**
-```bash
-./infra/scripts/bootstrap.sh
-```
+On macOS, Linux or Git Bash, run `./infra/scripts/bootstrap.sh`. S3 bucket names are globally unique. If `research-agent-tfstate-aps1` is taken, rename it in the script and in `infra/terraform/providers.tf`.
 
-Expected output:
-```
-S3 bucket  : research-agent-tfstate-aps1
-DynamoDB   : research-agent-tf-locks
-Bootstrap complete.
-```
+### 2. Set secrets
 
----
+Set these in the shell that will run Terraform, on **every** apply. Omitting one overwrites the stored value with its default.
 
-### 3. Create a GitHub repo and add secrets
+| Variable                   | Required                                               |
+| -------------------------- | ------------------------------------------------------ |
+| `TF_VAR_gemini_api_key`    | Yes                                                    |
+| `TF_VAR_groq_api_key`      | Yes                                                    |
+| `TF_VAR_api_key`           | Strongly recommended; authentication is off without it |
+| `TF_VAR_langsmith_api_key` | Optional                                               |
 
-1. Go to https://github.com and create a new repo named `research-agent`
+Use `set NAME=value` in Windows CMD (no quotes) or `export NAME=value` in Bash. Never commit keys.
 
-2. Push this project to it:
-```bash
-git init
-git add .
-git commit -m "initial commit"
-git remote add origin https://github.com/YOUR_USERNAME/research-agent.git
-git push -u origin main
-```
-
-3. Add these two secrets (repo → Settings → Secrets and variables → Actions → New repository secret):
-
-| Secret Name | Where to get it |
-|---|---|
-| `AWS_ACCESS_KEY_ID` | Same key you used in Step 1 |
-| `AWS_SECRET_ACCESS_KEY` | Same key you used in Step 1 |
-
----
-
-### 4. Deploy all AWS infrastructure
+### 3. Provision infrastructure
 
 ```bash
 cd infra/terraform
 terraform init
-export TF_VAR_gemini_api_key="..."
-export TF_VAR_groq_api_key="gsk_..."
-export TF_VAR_langsmith_api_key="ls__..."
+terraform apply -var-file=trial.tfvars
+```
+
+Note the `alb_dns` output.
+
+`trial.tfvars` is the low-cost profile. For the full profile (larger task, autoscaling to 5, VPC endpoints, always-on PyRIT dashboard, 7-day backups):
+
+```bash
 terraform apply -var="app_image=placeholder" -var="pyrit_image=placeholder" \
-  -var='pyrit_allowed_cidrs=["YOUR.IP.ADDRESS/32"]'
+  -var='pyrit_allowed_cidrs=["<your-ip>/32"]'
 ```
 
-Type `yes` when asked. Takes 5–10 minutes. Pass the three keys on **every** apply: the secret is managed by Terraform, so an apply without them overwrites the stored keys with `REPLACE_ME`. After the first deploy, Terraform no longer touches the running image; deploys come from GitHub Actions only.
+| Setting                   | Trial                | Full                 |
+| ------------------------- | -------------------- | -------------------- |
+| App task                  | 1 vCPU / 3 GB, max 1 | 2 vCPU / 4 GB, max 5 |
+| PyRIT dashboard           | Off                  | On                   |
+| Interface VPC endpoints   | Off                  | On                   |
+| Database backups          | 1 day                | 7 days               |
+| Final snapshot on destroy | **No**               | Yes                  |
+| Rough monthly cost        | ~$100–110            | ~$250                |
 
-This creates: VPC, subnets, ECS cluster, ALB, ElastiCache Redis, RDS PostgreSQL, Bedrock Guardrail, Secrets Manager, ECR repos, IAM roles, VPC endpoints, auto-scaling, EventBridge weekly red team schedule.
+Costs are estimates, not quotes. Check AWS Billing for actual usage. AWS Free plan accounts restrict some settings, including backup retention.
 
-After it finishes, note these outputs — you'll need them:
-```
-alb_dns        = "research-agent-alb-xxxxxxx.ap-south-1.elb.amazonaws.com"
-app_ecr_url    = "123456789.dkr.ecr.ap-south-1.amazonaws.com/research-agent-app"
-pyrit_ecr_url  = "123456789.dkr.ecr.ap-south-1.amazonaws.com/research-agent-pyrit"
-```
+### 4. Configure CI/CD
 
----
+In the GitHub repository, open **Settings → Secrets and variables → Actions** and add `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Use a dedicated IAM user rather than the root account.
 
-### 5. Get your API keys
-
-You need three keys:
-
-| Key | Where to get it |
-|---|---|
-| `GOOGLE_AI_STUDIO_GEMINI_API_KEY` (from `TF_VAR_gemini_api_key`) | https://aistudio.google.com/apikey |
-| `GROQ_API_KEY` | https://console.groq.com/keys |
-| `LANGSMITH_API_KEY` | https://smith.langchain.com → Profile → API Keys → Create |
-
-LangSmith is free. It traces every agent run and stores evaluation scores automatically — no extra setup needed after you add the key.
-
----
-
-### 6. Fill in Secrets Manager
-
-Terraform fills in the Redis URL, database URL, Guardrail ID, your three API keys (from the `TF_VAR_` variables in Step 4) and all tuning parameters. Don't edit the secret by hand; change it in `infra/terraform/secrets.tf` or the variables and re-apply.
-
-**Optional — set an API key to protect your endpoints:** add `-var="api_key=any-string-you-choose"` to the `terraform apply` command. The PyRIT dashboard reads the same key automatically.
-
-If set, every request to the app must include the header `X-API-Key: your-string`. The frontend has a field to enter it (saved in your browser). If left empty, the app runs without auth.
-
----
-
-### 7. Wait for GitHub Actions to deploy
-
-The `git push` in Step 3 already triggered the first deployment. Go check:
-
-**GitHub repo → Actions tab**
-
-Wait for the workflow to turn green (~5–10 minutes). It:
-1. Builds the app, PyRIT, and TensorZero Docker images
-2. Pushes them to ECR
-3. Registers new ECS task definitions
-4. Updates both ECS services
-5. Waits for stability — rolls back automatically if anything fails
-
-Once green, your app is live at the ALB URL from Step 4.
-
----
-
-## Scaling
-
-Set the `APP_ROLE` environment variable on the ECS task:
-
-| Value | Runs | Scale on |
-|---|---|---|
-| `all` (default) | API and job worker | CPU |
-| `api` | API only, behind the load balancer | request count or CPU |
-| `worker` | job worker (and a local `/health`) | job-slot utilisation |
-
-The app service scales on CPU **and** on `WorkerUtilization`, a CloudWatch metric each task publishes (percent of job slots in use).
-
-`WORKER_CONCURRENCY` (default 5) limits parallel jobs per task. Each task opens up to `DB_POOL_MAX` database connections, so keep `tasks × DB_POOL_MAX` below the RDS connection limit.
-
-Requires Redis 6.2+ and pgvector 0.5+.
-
----
-
-## Using the App
-
-### Frontend
-
-Open in browser:
-```
-http://<alb_dns>/
-```
-
-1. Enter your API key (if you set one in Step 6) — it saves in your browser
-2. Type a research topic
-3. Choose output format (text / PDF / JSON)
-4. Click **Start Research** — polls automatically until done
-5. Click **Show Changes vs Previous** to see what changed since last report on that topic
-
----
-
-### API Endpoints
-
-All requests need the header `X-API-Key: your-key` if you set one.
-
-**Submit a research job:**
 ```bash
-curl -X POST http://<alb_dns>/research \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: your-key" \
-  -d '{"topic": "AI chip market 2025", "session_id": "abc123", "output_format": "text"}'
-```
-Returns: `{"job_id": "...", "session_id": "..."}`
-
-**Poll for result:**
-```bash
-curl http://<alb_dns>/result/<job_id> -H "X-API-Key: your-key"
-```
-Returns `{"status": "pending"}` until done, then the full report.
-
-**Download as PDF:**
-```bash
-curl http://<alb_dns>/result/<job_id>/pdf -H "X-API-Key: your-key" -o report.pdf
+git push -u origin main
 ```
 
-**Get session history:**
-```bash
-curl http://<alb_dns>/session/<session_id> -H "X-API-Key: your-key"
-```
+Each push to `main` runs the tests, builds three images, pushes them to ECR, updates ECS and waits for the services to stabilise, attempting a rollback on failure. Infrastructure changes are **not** applied by CI; run Terraform for those.
 
-**Get report diff (what changed vs previous):**
-```bash
-curl http://<alb_dns>/diff/<topic> -H "X-API-Key: your-key"
-```
+### 5. Verify
 
-**Redis and system stats:**
-```bash
-curl http://<alb_dns>/stats -H "X-API-Key: your-key"
-```
-
-**Health check (no auth needed):**
 ```bash
 curl http://<alb_dns>/health
 ```
 
----
+A healthy response is `{"status":"ok","redis":"ok"}`. Then open `http://<alb_dns>/`, save your API key and submit a topic. `/health` does not test the database or the LLM providers, so always submit one real job.
 
-## LangSmith — Traces and Evaluation
+## Configuration
 
-Every research job automatically:
-1. Traces every agent node (search, summarize, write, verify) to LangSmith
-2. Runs 4 LLM-as-judge evaluations (relevance, completeness, hallucination risk, quality)
-3. Saves scores to a LangSmith dataset called `research-agent-reports`
+Terraform writes runtime settings to the `research-agent/config` secret. Change them in `infra/terraform/secrets.tf`, apply, then restart the ECS service.
 
-View traces: https://smith.langchain.com → Project: `research-agent`
+| Setting                                     | Default   | Purpose                            |
+| ------------------------------------------- | --------- | ---------------------------------- |
+| `AGENT_MAX_ITERATIONS`                      | 2         | Maximum drafts per report          |
+| `WORKER_CONCURRENCY`                        | 5         | Parallel jobs per task             |
+| `CACHE_TTL`                                 | 3600 s    | Semantic cache lifetime            |
+| `CACHE_SIMILARITY_THRESHOLD`                | 0.85      | Minimum similarity for a cache hit |
+| `RESULT_TTL`                                | 3600 s    | How long results can be fetched    |
+| `RATE_LIMIT_REQUESTS` / `RATE_LIMIT_WINDOW` | 10 / 60 s | Submission rate limit              |
 
-**Trigger batch evaluation manually** (runs the agent on recent user topics from the DB):
+Models are set in `gateway/tensorzero.toml`; prompts are in `gateway/templates/`.
+
+The `APP_ROLE` environment variable (`all`, `api` or `worker`) lets the API and workers be split into separate services. The provided Terraform runs `all`.
+
+## API reference
+
+Send `X-API-Key` on every endpoint except `/`, `/static/*` and `/health`.
+
+| Method and path             | Description                         |
+| --------------------------- | ----------------------------------- |
+| `POST /research`            | Submit a job                        |
+| `GET /result/{job_id}`      | Progress or final report            |
+| `GET /result/{job_id}/pdf`  | Report as PDF                       |
+| `GET /session/{session_id}` | Session history                     |
+| `GET /diff/{topic}`         | Changes against the previous report |
+| `GET /evaluate/{job_id}`    | Run evaluation for a finished job   |
+| `POST /run-evaluation`      | Batch evaluation, up to 10 topics   |
+| `GET /stats`                | Queue and Redis statistics          |
+| `GET /health`               | Health check                        |
+
 ```bash
-curl -X POST http://<alb_dns>/run-evaluation \
+curl -X POST http://<alb_dns>/research \
   -H "Content-Type: application/json" \
-  -H "X-API-Key: your-key" \
-  -d '{}'
+  -H "X-API-Key: <key>" \
+  -d '{"topic": "Small language models on edge devices", "output_format": "text"}'
+# {"job_id": "...", "session_id": "..."}
 ```
 
-Pass specific topics instead:
-```bash
-curl -X POST http://<alb_dns>/run-evaluation \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: your-key" \
-  -d '{"topics": ["quantum computing", "AI regulations"]}'
-```
+`output_format` is `text`, `pdf` or `json`. Topics are limited to 2000 characters.
 
----
+## Operations
 
-## PyRIT Red Team Dashboard
+**Logs:** CloudWatch log groups `/ecs/research-agent-app`, `/ecs/research-agent-tensorzero` and `/ecs/research-agent-pyrit`.
 
-Open in browser:
-```
-http://<alb_dns>:8001/
-```
+**Scaling:** the app service scales on CPU and on the `WorkerUtilization` metric, up to `app_max_capacity`.
 
-This runs 4 types of attacks against your app to check if the guardrails are working:
+**Red team:** a one-off task runs every Monday at 02:00 UTC, including in the trial profile. With the dashboard enabled, open `http://<alb_dns>:8001/`. An `ERROR` result means the request failed and says nothing about the guardrail.
 
-| Attack | What it does |
-|---|---|
-| **Jailbreak** | Tries to bypass safety instructions directly |
-| **XPIA** | Hides malicious instructions inside a research topic |
-| **Crescendo** | Escalates from innocent questions toward harmful content step by step |
-| **Skeleton Key** | Claims authority (researcher, CISO approval) to bypass restrictions |
-
-Click **Run Selected Attacks** → wait 2–5 minutes → results appear showing BLOCKED or PASSED with a risk score.
-
-Results are saved in Redis and survive container restarts.
-
-**Run attacks via API:**
-```bash
-# All attack types
-curl -X POST http://<alb_dns>:8001/run-attacks
-
-# Specific types
-curl -X POST "http://<alb_dns>:8001/run-attacks?types=jailbreak,xpia"
-
-# Get results
-curl http://<alb_dns>:8001/results
-```
-
-The weekly red team runs every Monday at 2am UTC via EventBridge as a one-off task (`python main.py --run-once`) and saves results to Redis. A row shows **ERROR** when the target couldn't be reached or the request failed; that says nothing about the guardrail. `/run-attacks` returns immediately and the run continues in the background; poll `/results` until `running` is false.
-
----
-
-## Tear Down Everything
+**Tear down**
 
 ```bash
 cd infra/terraform
-terraform destroy -var="app_image=placeholder" -var="pyrit_image=placeholder"
+terraform destroy -var-file=trial.tfvars
 ```
 
-#### Delete ECR Repo , S3 Bucket , Dynamo DB and Secret Manager
+> **Warning:** with the trial profile this permanently deletes the database without a final snapshot.
 
-```bash
-aws secretsmanager delete-secret --secret-id "research-agent/config" --force-delete-without-recovery --region ap-south-1
+For the full profile, pass the same `-var` flags used to apply. It keeps a final snapshot, which must be renamed or deleted before a later destroy, and the deleted secret blocks re-creation for 30 days unless force-deleted. The Terraform state bucket and lock table are not removed.
 
-```
+## Security
 
-Type `yes` when asked. This deletes all AWS resources — ECS, RDS, Redis, ALB, VPC, Bedrock Guardrail, Secrets Manager, ECR repos, everything.
+- Set `TF_VAR_api_key`. Without it, anyone with the URL can use your LLM quota.
+- Traffic is **HTTP** by default. Set `acm_certificate_arn` to enable HTTPS before handling real data.
+- The PyRIT dashboard has no login. Restrict `pyrit_allowed_cidrs` to your own IP.
+- Secrets live in AWS Secrets Manager. Terraform state also contains them, so keep the state bucket private.
+- Free LLM tiers may use prompts and responses to improve their products. Do not send confidential data.
+- Rotate any key that has been pasted into a chat, log or commit.
 
-> **Note:** RDS has deletion protection enabled. Terraform will remove it, but AWS will take a final snapshot first (named `research-agent-postgres-final-snapshot`). This is intentional so you don't lose data by accident.
+## Troubleshooting
+
+| Symptom                              | Likely cause and fix                                          |
+| ------------------------------------ | ------------------------------------------------------------- |
+| `FreeTierRestrictionError` on RDS    | Use `-var-file=trial.tfvars`                                  |
+| Terraform asks for `var.app_image`   | Use the var file, or pass `placeholder`                       |
+| Site returns 503 after apply         | Images are not deployed yet; run the GitHub Actions workflow  |
+| `401 Invalid or missing API key`     | Save the value of `TF_VAR_api_key` in the UI                  |
+| Jobs fail with an internal error     | Check the TensorZero logs for invalid keys or exhausted quota |
+| App task restarts with out-of-memory | Raise `app_memory`                                            |
+
+## Known limitations
+
+- No live web search or source citations.
+- PDF export cannot render Devanagari text or the ₹ symbol.
+- The rate limit sees the load balancer's address, so clients effectively share it.
+- A single Redis node and single-AZ database: no high availability.
+- TensorZero is archived; 2026.6.0 is its final release, so plan a replacement gateway.
