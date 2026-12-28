@@ -1,0 +1,38 @@
+[gateway]
+bind_address = "0.0.0.0:3000"
+
+[models.research_model]
+routing = ["gemini_primary", "groq_fallback"]
+
+# A provider that hangs is abandoned so the fallback gets a turn.
+[models.research_model.providers.gemini_primary]
+type = "google_ai_studio_gemini"
+model_name = "gemini-3.1-flash-lite"
+timeouts = { non_streaming = { total_ms = 90000 } }
+
+[models.research_model.providers.groq_fallback]
+type = "groq"
+model_name = "openai/gpt-oss-120b"
+timeouts = { non_streaming = { total_ms = 60000 } }
+
+# No temperature: the provider defaults are used.
+# max_tokens includes reasoning tokens, hence the headroom.
+[functions.research_summarize]
+type = "chat"
+
+[functions.research_summarize.variants.primary]
+type = "chat_completion"
+model = "research_model"
+reasoning_effort = "low"
+max_tokens = 4000
+system_template = "templates/research_summarize_system.minijinja"
+
+[functions.report_write]
+type = "chat"
+
+[functions.report_write.variants.primary]
+type = "chat_completion"
+model = "research_model"
+reasoning_effort = "low"
+max_tokens = 8000
+system_template = "templates/report_write_system.minijinja"

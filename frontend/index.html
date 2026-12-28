@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Research Agent</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="static/css/styles.css">
+</head>
+<body>
+  <div id="stage" aria-label="3D view of the research pipeline. Drag to rotate, scroll to zoom.">
+    <canvas id="scene"></canvas>
+    <div id="labels"></div>
+    <p id="node-info" role="status" hidden></p>
+    <button id="reset-view" class="ghost" type="button">Reset view</button>
+  </div>
+
+  <main class="console">
+    <header>
+      <h1>Research Agent</h1>
+      <p>Ask a question and watch four agents build the report.</p>
+      <p id="demo-note" hidden>Demo mode: the run and report are simulated.</p>
+    </header>
+
+    <form id="ask">
+      <label for="topic">Research topic</label>
+      <textarea id="topic" rows="3" maxlength="2000" required placeholder="How are small language models changing on-device AI?"></textarea>
+      <div class="pair">
+        <label>Output format
+          <select id="format">
+            <option value="text">Plain text</option>
+            <option value="pdf">PDF export</option>
+            <option value="json">Structured JSON</option>
+          </select>
+        </label>
+        <label>Session ID
+          <input id="session-id" maxlength="64" pattern="[A-Za-z0-9_\-]*" placeholder="Auto">
+        </label>
+      </div>
+      <button id="submit-btn" class="primary">Start research</button>
+    </form>
+
+    <p id="job-status" role="status" data-kind="idle">Ready.</p>
+    <p id="job-id-label" class="muted"></p>
+    <button id="open-report" class="ghost" type="button" hidden>Read report</button>
+
+    <details>
+      <summary>API key</summary>
+      <div class="inline">
+        <input type="password" id="api-key" placeholder="X-API-Key" aria-label="API key">
+        <button id="save-key" class="ghost" type="button">Save key</button>
+      </div>
+      <p id="key-status" class="muted">Stored only in this browser.</p>
+    </details>
+
+    <details>
+      <summary>Session history</summary>
+      <div id="session-box"><p class="muted">No session yet.</p></div>
+      <button id="new-session" class="ghost" type="button">New session</button>
+    </details>
+  </main>
+
+  <ol id="rail" aria-label="Pipeline progress">
+    <li data-stage="queued">Queued</li>
+    <li data-stage="recall">Memory</li>
+    <li data-stage="search">Research</li>
+    <li data-stage="summarize">Summarize</li>
+    <li data-stage="write">Write</li>
+    <li data-stage="verify">Verify</li>
+    <li data-stage="guard">Safety check</li>
+  </ol>
+
+  <aside id="reader" aria-label="Report" hidden>
+    <div class="reader-bar">
+      <button id="pdf-btn" class="ghost" type="button">Download PDF</button>
+      <button id="json-btn" class="ghost" type="button">Copy JSON</button>
+      <button id="diff-btn" class="ghost" type="button">Compare with previous</button>
+      <button id="close-report" class="ghost" type="button">Close</button>
+    </div>
+    <pre id="diff-box" hidden></pre>
+    <article id="report-box"></article>
+  </aside>
+
+  <script type="module" src="static/js/main.js"></script>
+</body>
+</html>

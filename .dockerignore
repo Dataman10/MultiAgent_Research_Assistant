@@ -1,0 +1,11 @@
+.git
+.venv
+venv
+**/__pycache__
+.env
+*.env
+terraform
+*.tfvars
+infra
+tests
+README.md
