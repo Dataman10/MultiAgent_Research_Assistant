@@ -43,7 +43,12 @@ FRONTEND = _frontend_dir()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     config = state.config = Config()
-    state.redis = aioredis.from_url(config.redis_url, decode_responses=True, health_check_interval=30)
+    state.redis = aioredis.from_url(
+    config.redis_url,
+    decode_responses=True,
+    health_check_interval=30,
+    socket_timeout=15,
+)
     await init_pool(config)
     await db_migrate(config)
     state.graph = build_graph(config)
